@@ -1,0 +1,21 @@
+[Unit]
+Description=Geofence Server with ProTime Integration
+After=network.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/geofence-server
+ExecStart=/home/YOUR_USER/geofence-server/geofence-server
+Restart=on-failure
+RestartSec=5
+
+# Credentials - edit these values
+Environment="PROTIME_USERNAME=your_username"
+Environment="PROTIME_PASSWORD=your_password"
+
+# Or load from a separate file (more secure, file should be chmod 600):
+# EnvironmentFile=/home/YOUR_USER/.config/geofence-server/credentials
+
+[Install]
+WantedBy=multi-user.target

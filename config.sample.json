@@ -1,0 +1,13 @@
+{
+  "port": "8080",
+  "grace_period_seconds": 120,
+  "protime": {
+    "enabled": true,
+    "url": "https://YOURCOMPANY.myprotime.eu/",
+    "username": "your_username",
+    "password": "your_password",
+    "earliest_hour": "06:30",
+    "latest_hour": "21:30",
+    "weekdays_only": true
+  }
+}
