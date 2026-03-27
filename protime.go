@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"math"
+	"math/rand"
 	"os"
 	"strings"
 	"time"
@@ -74,6 +76,80 @@ func (p *ProTimeClient) step(label string, page *rod.Page) {
 	}
 	fmt.Printf("\n>>> ProTime [STEP] %s\n>>> Inspect the browser, then press Enter to continue...", label)
 	bufio.NewReader(os.Stdin).ReadString('\n')
+}
+
+// humanPause sleeps for a random duration in [min, max].
+func humanPause(min, max time.Duration) {
+	time.Sleep(min + time.Duration(rand.Int63n(int64(max-min+1))))
+}
+
+// click hovers over the element, pauses briefly, then clicks — mimicking a human.
+func (p *ProTimeClient) click(el *rod.Element) error {
+	if err := el.Hover(); err != nil {
+		return err
+	}
+	humanPause(120*time.Millisecond, 380*time.Millisecond)
+	return el.Click(proto.InputMouseButtonLeft, 1)
+}
+
+// wander moves the mouse to a random viewport position along a quadratic Bézier
+// curve that mimics right-handed mouse movement:
+//   - The arc bows clockwise (75% of the time) — wrist-pivot bias
+//   - Speed follows a smoothstep curve: slow start, fast middle, slow arrival
+func (p *ProTimeClient) wander(page *rod.Page) {
+	res, err := page.Eval(`() => ({w: window.innerWidth, h: window.innerHeight})`)
+	if err != nil {
+		return
+	}
+	w := res.Value.Get("w").Num()
+	h := res.Value.Get("h").Num()
+
+	start := page.Mouse.Position()
+	end := proto.Point{
+		X: rand.Float64() * w,
+		Y: rand.Float64() * h * 0.65,
+	}
+
+	// Build a control point that is perpendicular to the direction of travel.
+	// Rotating the direction vector 90° clockwise gives the natural arc direction
+	// for a right-handed wrist pivot.
+	dx := end.X - start.X
+	dy := end.Y - start.Y
+	dist := math.Sqrt(dx*dx + dy*dy)
+	if dist < 1 {
+		return
+	}
+	// Perpendicular-clockwise unit vector: (dx,dy) rotated 90° CW → (dy, -dx)
+	perpX := dy / dist
+	perpY := -dx / dist
+
+	// Arc magnitude: 15–40% of travel distance; clockwise 75% of the time
+	arc := dist * (0.15 + rand.Float64()*0.25)
+	if rand.Float64() < 0.25 { // 25% counter-clockwise, just enough to not be mechanical
+		arc = -arc
+	}
+	ctrl := proto.Point{
+		X: (start.X+end.X)/2 + perpX*arc,
+		Y: (start.Y+end.Y)/2 + perpY*arc,
+	}
+
+	// Smoothstep easing: t³(6t²−15t+10) maps linear progress to a slow-fast-slow curve
+	ease := func(t float64) float64 {
+		return t * t * t * (t*(t*6-15) + 10)
+	}
+
+	steps := rand.Intn(10) + 8
+	i := 0
+	page.Mouse.MoveAlong(func() (proto.Point, bool) {
+		i++
+		t := ease(float64(i) / float64(steps))
+		pt := proto.Point{
+			X: (1-t)*(1-t)*start.X + 2*(1-t)*t*ctrl.X + t*t*end.X,
+			Y: (1-t)*(1-t)*start.Y + 2*(1-t)*t*ctrl.Y + t*t*end.Y,
+		}
+		return pt, i >= steps
+	})
+	humanPause(60*time.Millisecond, 180*time.Millisecond)
 }
 
 // generateTOTP generates a 6-digit RFC 6238 TOTP code (HMAC-SHA1, 30-second step).
@@ -157,6 +233,7 @@ func (p *ProTimeClient) performLogin(page *rod.Page) error {
 	log.Printf("ProTime: Logging in as %s", p.Username)
 
 	// --- Email ---
+	p.wander(page)
 	emailField, err := page.Timeout(p.Timeout).Element(`input[name="loginfmt"]`)
 	if err != nil {
 		return fmt.Errorf("failed to find email field: %w", err)
@@ -164,12 +241,13 @@ func (p *ProTimeClient) performLogin(page *rod.Page) error {
 	if err := emailField.Input(p.Username); err != nil {
 		return fmt.Errorf("failed to enter email: %w", err)
 	}
+	humanPause(300*time.Millisecond, 700*time.Millisecond)
 
 	nextBtn, err := page.Element(`#idSIButton9`)
 	if err != nil {
 		return fmt.Errorf("failed to find Next button: %w", err)
 	}
-	if err := nextBtn.Click(proto.InputMouseButtonLeft, 1); err != nil {
+	if err := p.click(nextBtn); err != nil {
 		return fmt.Errorf("failed to click Next: %w", err)
 	}
 	log.Printf("ProTime: Waiting for password field...")
@@ -182,6 +260,7 @@ func (p *ProTimeClient) performLogin(page *rod.Page) error {
 	}
 	p.step("after Next — inspect: is the password field visible?", page)
 
+	p.wander(page)
 	passwordField, err := page.Timeout(p.Timeout).Element(`input[name="passwd"]`)
 	if err != nil {
 		return fmt.Errorf("failed to find password field: %w", err)
@@ -189,12 +268,13 @@ func (p *ProTimeClient) performLogin(page *rod.Page) error {
 	if err := passwordField.Input(p.Password); err != nil {
 		return fmt.Errorf("failed to enter password: %w", err)
 	}
+	humanPause(300*time.Millisecond, 800*time.Millisecond)
 
 	signInBtn, err := page.Element(`#idSIButton9`)
 	if err != nil {
 		return fmt.Errorf("failed to find Sign in button: %w", err)
 	}
-	if err := signInBtn.Click(proto.InputMouseButtonLeft, 1); err != nil {
+	if err := p.click(signInBtn); err != nil {
 		return fmt.Errorf("failed to click Sign in: %w", err)
 	}
 	log.Printf("ProTime: Waiting for page after Sign in...")
@@ -218,14 +298,16 @@ func (p *ProTimeClient) performLogin(page *rod.Page) error {
 			log.Printf("ProTime: No TOTP input found (MFA may not be required this session)")
 		} else {
 			log.Printf("ProTime: Entering TOTP code")
+			p.wander(page)
 			if err := totpInput.Input(totpCode); err != nil {
 				return fmt.Errorf("failed to enter TOTP code: %w", err)
 			}
+			humanPause(400*time.Millisecond, 900*time.Millisecond)
 			verifyBtn, err := page.Element(`#idSubmit_SAOTCC_Continue`)
 			if err != nil {
 				return fmt.Errorf("failed to find TOTP verify button: %w", err)
 			}
-			if err := verifyBtn.Click(proto.InputMouseButtonLeft, 1); err != nil {
+			if err := p.click(verifyBtn); err != nil {
 				return fmt.Errorf("failed to submit TOTP: %w", err)
 			}
 			if err := page.WaitStable(2 * time.Second); err != nil {
@@ -245,7 +327,8 @@ func (p *ProTimeClient) performLogin(page *rod.Page) error {
 		log.Printf("ProTime: No account picker found, continuing")
 	} else {
 		log.Printf("ProTime: Selecting account %s", p.Username)
-		if err := accountTile.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		humanPause(200*time.Millisecond, 500*time.Millisecond)
+		if err := p.click(accountTile); err != nil {
 			return fmt.Errorf("failed to click account tile: %w", err)
 		}
 		if err := page.WaitStable(2 * time.Second); err != nil {
@@ -369,7 +452,8 @@ func (p *ProTimeClient) Clock(action ClockAction) error {
 	}
 
 	log.Printf("ProTime: Clicking clock button to clock %s", action)
-	if err := clockBtn.Click(proto.InputMouseButtonLeft, 1); err != nil {
+	humanPause(400*time.Millisecond, 1200*time.Millisecond)
+	if err := p.click(clockBtn); err != nil {
 		return fmt.Errorf("failed to click clock button: %w", err)
 	}
 
@@ -380,7 +464,8 @@ func (p *ProTimeClient) Clock(action ClockAction) error {
 	}
 
 	log.Printf("ProTime: Confirming clock %s action", action)
-	if err := confirmBtn.Click(proto.InputMouseButtonLeft, 1); err != nil {
+	humanPause(300*time.Millisecond, 800*time.Millisecond)
+	if err := p.click(confirmBtn); err != nil {
 		return fmt.Errorf("failed to click confirm button: %w", err)
 	}
 
