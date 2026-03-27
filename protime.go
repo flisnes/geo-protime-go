@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -180,10 +181,12 @@ func (p *ProTimeClient) Clock(action ClockAction) error {
 	// Check if we need to take action
 	if action == ClockIn && currentlyClockedIn {
 		log.Printf("ProTime: Already clocked in, skipping clock in action")
+		go sendAlreadyNotification(action)
 		return nil
 	}
 	if action == ClockOut && !currentlyClockedIn {
 		log.Printf("ProTime: Already clocked out, skipping clock out action")
+		go sendAlreadyNotification(action)
 		return nil
 	}
 
@@ -211,5 +214,65 @@ func (p *ProTimeClient) Clock(action ClockAction) error {
 	}
 
 	log.Printf("ProTime: Clock %s completed successfully", action)
+
+	// Send push notification
+	go sendNotification(action)
+
 	return nil
+}
+
+// sendNotification sends a push notification via the notify dispatcher
+func sendNotification(action ClockAction) {
+	var message string
+	if action == ClockIn {
+		message = "Clocked IN to ProTime"
+	} else {
+		message = "Clocked OUT of ProTime"
+	}
+
+	cmd := exec.Command("/home/flisbrix/notify/notify.sh", "protime", message, "ProTime")
+	if err := cmd.Run(); err != nil {
+		log.Printf("ProTime: Failed to send notification: %v", err)
+	}
+}
+
+// sendAlreadyNotification sends a notification when already in desired state
+func sendAlreadyNotification(action ClockAction) {
+	var message string
+	if action == ClockIn {
+		message = "Already clocked IN to ProTime"
+	} else {
+		message = "Already clocked OUT of ProTime"
+	}
+
+	cmd := exec.Command("/home/flisbrix/notify/notify.sh", "protime", message, "ProTime")
+	if err := cmd.Run(); err != nil {
+		log.Printf("ProTime: Failed to send already-notification: %v", err)
+	}
+}
+
+// sendSkipNotification sends a notification when skip is activated
+func sendSkipNotification(reason string, duration time.Duration) {
+	message := fmt.Sprintf("Skip activated: next clock will be skipped (expires in %v)", duration.Round(time.Minute))
+
+	cmd := exec.Command("/home/flisbrix/notify/notify.sh", "protime", message, "ProTime Skip")
+	if err := cmd.Run(); err != nil {
+		log.Printf("ProTime: Failed to send skip notification: %v", err)
+	}
+}
+
+// sendSkippedNotification sends a notification when a clock was skipped
+func sendSkippedNotification(action ClockAction, reason string) {
+	var actionStr string
+	if action == ClockIn {
+		actionStr = "IN"
+	} else {
+		actionStr = "OUT"
+	}
+	message := fmt.Sprintf("Skipped clock %s (%s)", actionStr, reason)
+
+	cmd := exec.Command("/home/flisbrix/notify/notify.sh", "protime", message, "ProTime Skipped")
+	if err := cmd.Run(); err != nil {
+		log.Printf("ProTime: Failed to send skipped notification: %v", err)
+	}
 }

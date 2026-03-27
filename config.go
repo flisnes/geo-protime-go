@@ -7,9 +7,17 @@ import (
 )
 
 type Config struct {
-	Port        string        `json:"port"`
-	GracePeriod time.Duration `json:"grace_period_seconds"`
+	Port        string         `json:"port"`
+	GracePeriod time.Duration  `json:"grace_period_seconds"`
 	ProTime     *ProTimeConfig `json:"protime,omitempty"`
+	Ntfy        *NtfyConfig    `json:"ntfy,omitempty"`
+}
+
+type NtfyConfig struct {
+	URL          string `json:"url"`           // e.g. "http://localhost:8090"
+	CommandTopic string `json:"command_topic"` // e.g. "protime-cmd"
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
 }
 
 type ProTimeConfig struct {
@@ -42,6 +50,7 @@ func LoadConfig(path string) (*Config, error) {
 		Port               string          `json:"port"`
 		GracePeriodSeconds int             `json:"grace_period_seconds"`
 		ProTime            *ProTimeConfig  `json:"protime,omitempty"`
+		Ntfy               *NtfyConfig     `json:"ntfy,omitempty"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -55,6 +64,7 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.GracePeriod = time.Duration(raw.GracePeriodSeconds) * time.Second
 	}
 	cfg.ProTime = raw.ProTime
+	cfg.Ntfy = raw.Ntfy
 
 	// Set defaults and environment variable overrides for ProTime
 	if cfg.ProTime != nil && cfg.ProTime.Enabled {

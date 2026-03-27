@@ -15,6 +15,9 @@ config.json
 # Credentials
 credentials
 
+# Local deployment docs
+*.local.md
+
 # IDE
 .idea/
 .vscode/
