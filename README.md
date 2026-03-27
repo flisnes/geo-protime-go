@@ -23,8 +23,6 @@ A Go server that receives geofence events from mobile apps and automatically clo
 ### Build
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/geofence-server.git
-cd geofence-server
 go build -o geofence-server .
 ```
 
@@ -45,6 +43,7 @@ cp config.sample.json config.json
     "url": "https://YOURCOMPANY.myprotime.eu/",
     "username": "your_username",
     "password": "your_password",
+    "totp_secret": "YOUR_BASE32_TOTP_SECRET",
     "earliest_hour": "06:30",
     "latest_hour": "21:30",
     "weekdays_only": true

@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -40,6 +41,10 @@ var (
 )
 
 func main() {
+	clockFlag := flag.String("clock", "", "Run a single ProTime clock action and exit (in or out)")
+	loginTest := flag.Bool("login-test", false, "Test ProTime login only (no clocking) and exit")
+	flag.Parse()
+
 	var err error
 
 	// Load configuration
@@ -63,6 +68,7 @@ func main() {
 				cfg.ProTime.URL,
 				cfg.ProTime.Username,
 				cfg.ProTime.Password,
+				cfg.ProTime.TOTPSecret,
 				cfg.ProTime.EarliestHour,
 				cfg.ProTime.LatestHour,
 				weekdaysOnly,
@@ -73,6 +79,38 @@ func main() {
 		}
 	} else {
 		log.Printf("ProTime integration disabled (configure in config.json)")
+	}
+
+	// -login-test: verify login only, no clocking
+	if *loginTest {
+		if protime == nil {
+			log.Fatalf("ProTime is not configured or not enabled")
+		}
+		if err := protime.TestLogin(); err != nil {
+			log.Fatalf("ProTime login test failed: %v", err)
+		}
+		return
+	}
+
+	// -clock=in/out: run a single clock action and exit (no server, no DB)
+	if *clockFlag != "" {
+		if protime == nil {
+			log.Fatalf("ProTime is not configured or not enabled")
+		}
+		var action ClockAction
+		switch *clockFlag {
+		case "in":
+			action = ClockIn
+		case "out":
+			action = ClockOut
+		default:
+			log.Fatalf("Invalid -clock value %q — use 'in' or 'out'", *clockFlag)
+		}
+		if err := protime.Clock(action); err != nil {
+			log.Fatalf("ProTime clock %s failed: %v", action, err)
+		}
+		log.Printf("ProTime clock %s completed", action)
+		return
 	}
 
 	// Initialize database

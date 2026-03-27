@@ -13,13 +13,14 @@ type Config struct {
 }
 
 type ProTimeConfig struct {
-	Enabled       bool   `json:"enabled"`
-	URL           string `json:"url"`
-	Username      string `json:"username,omitempty"` // Can be set in config or PROTIME_USERNAME env var
-	Password      string `json:"password,omitempty"` // Can be set in config or PROTIME_PASSWORD env var
-	EarliestHour  string `json:"earliest_hour,omitempty"`  // e.g. "06:30", default "06:30"
-	LatestHour    string `json:"latest_hour,omitempty"`    // e.g. "21:30", default "21:30"
-	WeekdaysOnly  bool   `json:"weekdays_only"`            // default true
+	Enabled      bool   `json:"enabled"`
+	URL          string `json:"url"`
+	Username     string `json:"username,omitempty"`    // Can be set in config or PROTIME_USERNAME env var
+	Password     string `json:"password,omitempty"`    // Can be set in config or PROTIME_PASSWORD env var
+	TOTPSecret   string `json:"totp_secret,omitempty"` // Base32 TOTP secret for 2FA; can be set via PROTIME_TOTP_SECRET env var
+	EarliestHour string `json:"earliest_hour,omitempty"` // e.g. "06:30", default "06:30"
+	LatestHour   string `json:"latest_hour,omitempty"`   // e.g. "21:30", default "21:30"
+	WeekdaysOnly bool   `json:"weekdays_only"`           // default true
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -75,6 +76,9 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		if envPass := os.Getenv("PROTIME_PASSWORD"); envPass != "" {
 			cfg.ProTime.Password = envPass
+		}
+		if envTOTP := os.Getenv("PROTIME_TOTP_SECRET"); envTOTP != "" {
+			cfg.ProTime.TOTPSecret = envTOTP
 		}
 	}
 
