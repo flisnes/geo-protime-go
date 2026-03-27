@@ -7,9 +7,18 @@ import (
 )
 
 type Config struct {
-	Port        string        `json:"port"`
-	GracePeriod time.Duration `json:"grace_period_seconds"`
+	Port        string         `json:"port"`
+	GracePeriod time.Duration  `json:"grace_period_seconds"`
 	ProTime     *ProTimeConfig `json:"protime,omitempty"`
+	Ntfy        *NtfyConfig    `json:"ntfy,omitempty"`
+}
+
+type NtfyConfig struct {
+	URL               string `json:"url"`                          // e.g. "https://ntfy.sh"
+	CommandTopic      string `json:"command_topic"`                 // topic to listen for incoming commands
+	NotificationTopic string `json:"notification_topic,omitempty"` // topic for outgoing notifications; defaults to command_topic
+	Username          string `json:"username,omitempty"`
+	Password          string `json:"password,omitempty"`
 }
 
 type ProTimeConfig struct {
@@ -43,6 +52,7 @@ func LoadConfig(path string) (*Config, error) {
 		Port               string          `json:"port"`
 		GracePeriodSeconds int             `json:"grace_period_seconds"`
 		ProTime            *ProTimeConfig  `json:"protime,omitempty"`
+		Ntfy               *NtfyConfig     `json:"ntfy,omitempty"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -56,6 +66,7 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.GracePeriod = time.Duration(raw.GracePeriodSeconds) * time.Second
 	}
 	cfg.ProTime = raw.ProTime
+	cfg.Ntfy = raw.Ntfy
 
 	// Set defaults and environment variable overrides for ProTime
 	if cfg.ProTime != nil && cfg.ProTime.Enabled {
@@ -87,13 +98,15 @@ func LoadConfig(path string) (*Config, error) {
 
 func (c *Config) Save(path string) error {
 	raw := struct {
-		Port               string          `json:"port"`
-		GracePeriodSeconds int             `json:"grace_period_seconds"`
-		ProTime            *ProTimeConfig  `json:"protime,omitempty"`
+		Port               string         `json:"port"`
+		GracePeriodSeconds int            `json:"grace_period_seconds"`
+		ProTime            *ProTimeConfig `json:"protime,omitempty"`
+		Ntfy               *NtfyConfig    `json:"ntfy,omitempty"`
 	}{
 		Port:               c.Port,
 		GracePeriodSeconds: int(c.GracePeriod.Seconds()),
 		ProTime:            c.ProTime,
+		Ntfy:               c.Ntfy,
 	}
 
 	data, err := json.MarshalIndent(raw, "", "  ")

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -32,13 +34,294 @@ type PendingClock struct {
 	Cancelled bool
 }
 
+// SkipDirection specifies which clock action to skip
+type SkipDirection string
+
+const (
+	SkipAny SkipDirection = "any" // Skip next clock action (in or out)
+	SkipIn  SkipDirection = "in"  // Skip only clock-in
+	SkipOut SkipDirection = "out" // Skip only clock-out
+)
+
+// SkipState tracks whether the next clock action should be skipped
+type SkipState struct {
+	Active    bool          `json:"active"`
+	Direction SkipDirection `json:"direction,omitempty"` // Which action to skip
+	Reason    string        `json:"reason,omitempty"`
+	ExpiresAt time.Time     `json:"expires_at,omitempty"`
+	SetAt     time.Time     `json:"set_at"`
+}
+
 var (
 	db            *sql.DB
 	cfg           *Config
 	protime       *ProTimeClient
 	pendingClocks = make(map[string]*PendingClock) // key: zone
 	pendingMu     sync.Mutex
+	skipState     SkipState
+	skipMu        sync.RWMutex
 )
+
+const skipExpiration = 12 * time.Hour // Skip expires after 12 hours
+
+// setSkipState activates skip for the next clock action
+func setSkipState(direction SkipDirection, reason string) {
+	skipMu.Lock()
+	defer skipMu.Unlock()
+
+	skipState = SkipState{
+		Active:    true,
+		Direction: direction,
+		Reason:    reason,
+		ExpiresAt: time.Now().Add(skipExpiration),
+		SetAt:     time.Now(),
+	}
+
+	log.Printf("Skip activated: direction=%s reason=%q expires=%v", direction, reason, skipState.ExpiresAt.Format(time.RFC3339))
+	go sendSkipNotification(reason, skipExpiration)
+}
+
+// clearSkipState deactivates skip
+func clearSkipState() {
+	skipMu.Lock()
+	defer skipMu.Unlock()
+
+	skipState = SkipState{}
+	log.Printf("Skip state cleared")
+}
+
+// shouldSkip checks if the given action should be skipped
+func shouldSkip(action ClockAction) (bool, string) {
+	skipMu.RLock()
+	defer skipMu.RUnlock()
+
+	if !skipState.Active {
+		return false, ""
+	}
+
+	// Check expiration
+	if time.Now().After(skipState.ExpiresAt) {
+		// Expired - will be cleared by the caller
+		return false, ""
+	}
+
+	// Check direction match
+	switch skipState.Direction {
+	case SkipAny:
+		return true, skipState.Reason
+	case SkipIn:
+		if action == ClockIn {
+			return true, skipState.Reason
+		}
+	case SkipOut:
+		if action == ClockOut {
+			return true, skipState.Reason
+		}
+	}
+
+	return false, ""
+}
+
+// getSkipState returns a copy of the current skip state
+func getSkipState() SkipState {
+	skipMu.RLock()
+	defer skipMu.RUnlock()
+
+	// Check and clear if expired
+	if skipState.Active && time.Now().After(skipState.ExpiresAt) {
+		// Return expired state but mark inactive
+		state := skipState
+		state.Active = false
+		return state
+	}
+
+	return skipState
+}
+
+// startNtfySubscription subscribes to ntfy topic for skip commands
+func startNtfySubscription() {
+	if cfg.Ntfy == nil || cfg.Ntfy.URL == "" || cfg.Ntfy.CommandTopic == "" {
+		log.Printf("Ntfy subscription not configured (skipping)")
+		return
+	}
+
+	url := fmt.Sprintf("%s/%s/sse", strings.TrimSuffix(cfg.Ntfy.URL, "/"), cfg.Ntfy.CommandTopic)
+	log.Printf("Starting ntfy subscription: %s", url)
+
+	go func() {
+		for {
+			if err := subscribeToNtfy(url); err != nil {
+				log.Printf("Ntfy subscription error: %v (reconnecting in 10s)", err)
+				time.Sleep(10 * time.Second)
+			}
+		}
+	}()
+}
+
+// subscribeToNtfy connects to ntfy SSE stream and processes messages
+func subscribeToNtfy(url string) error {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+
+	// Add auth if configured
+	if cfg.Ntfy.Username != "" && cfg.Ntfy.Password != "" {
+		req.SetBasicAuth(cfg.Ntfy.Username, cfg.Ntfy.Password)
+	}
+
+	client := &http.Client{
+		Timeout: 0, // No timeout for SSE
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to connect: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+	}
+
+	log.Printf("Ntfy subscription connected")
+
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		// SSE format: data: {...json...}
+		if strings.HasPrefix(line, "data: ") {
+			data := strings.TrimPrefix(line, "data: ")
+			processNtfyMessage(data)
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("stream error: %w", err)
+	}
+
+	return fmt.Errorf("stream closed")
+}
+
+// processNtfyMessage handles incoming ntfy messages
+func processNtfyMessage(data string) {
+	var msg struct {
+		Message string `json:"message"`
+		Title   string `json:"title"`
+	}
+
+	if err := json.Unmarshal([]byte(data), &msg); err != nil {
+		log.Printf("Ntfy: failed to parse message: %v", err)
+		return
+	}
+
+	// Normalize message
+	cmd := strings.ToLower(strings.TrimSpace(msg.Message))
+	if cmd == "" {
+		return // Ignore keepalive/empty messages
+	}
+	log.Printf("Ntfy command received: %q", cmd)
+
+	switch {
+	case cmd == "skip" || cmd == "skip next":
+		setSkipState(SkipAny, "ntfy command")
+	case cmd == "skip in":
+		setSkipState(SkipIn, "ntfy command (in only)")
+	case cmd == "skip out":
+		setSkipState(SkipOut, "ntfy command (out only)")
+	case cmd == "cancel" || cmd == "clear":
+		clearSkipState()
+		go sendSkipCancelledNotification()
+	case cmd == "status":
+		go sendStatusNotification()
+	default:
+		log.Printf("Ntfy: unknown command %q", cmd)
+	}
+}
+
+// sendNtfy posts a notification to the configured ntfy notification topic.
+func sendNtfy(message, title string) {
+	if cfg.Ntfy == nil || cfg.Ntfy.URL == "" {
+		return
+	}
+	topic := cfg.Ntfy.NotificationTopic
+	if topic == "" {
+		topic = cfg.Ntfy.CommandTopic
+	}
+	if topic == "" {
+		return
+	}
+
+	url := strings.TrimSuffix(cfg.Ntfy.URL, "/") + "/" + topic
+	req, err := http.NewRequest("POST", url, strings.NewReader(message))
+	if err != nil {
+		log.Printf("Ntfy: failed to build request: %v", err)
+		return
+	}
+	req.Header.Set("Content-Type", "text/plain")
+	if title != "" {
+		req.Header.Set("Title", title)
+	}
+	if cfg.Ntfy.Username != "" && cfg.Ntfy.Password != "" {
+		req.SetBasicAuth(cfg.Ntfy.Username, cfg.Ntfy.Password)
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("Ntfy: failed to send notification: %v", err)
+		return
+	}
+	resp.Body.Close()
+}
+
+func sendNotification(action ClockAction) {
+	if action == ClockIn {
+		sendNtfy("Clocked IN", "ProTime")
+	} else {
+		sendNtfy("Clocked OUT", "ProTime")
+	}
+}
+
+func sendAlreadyNotification(action ClockAction) {
+	if action == ClockIn {
+		sendNtfy("Already clocked IN — no action taken", "ProTime")
+	} else {
+		sendNtfy("Already clocked OUT — no action taken", "ProTime")
+	}
+}
+
+func sendSkipNotification(reason string, duration time.Duration) {
+	sendNtfy(fmt.Sprintf("Skip activated: next clock will be skipped (expires in %v)", duration.Round(time.Minute)), "ProTime Skip")
+}
+
+func sendSkippedNotification(action ClockAction, reason string) {
+	if action == ClockIn {
+		sendNtfy(fmt.Sprintf("Skipped clock IN (%s)", reason), "ProTime Skipped")
+	} else {
+		sendNtfy(fmt.Sprintf("Skipped clock OUT (%s)", reason), "ProTime Skipped")
+	}
+}
+
+func sendSkipCancelledNotification() {
+	sendNtfy("Skip cancelled", "ProTime")
+}
+
+func sendClockErrorNotification(action ClockAction, err error) {
+	sendNtfy(fmt.Sprintf("Failed to clock %s: %v", action, err), "ProTime Error")
+}
+
+func sendStatusNotification() {
+	state := getSkipState()
+	if state.Active {
+		remaining := time.Until(state.ExpiresAt).Round(time.Minute)
+		sendNtfy(fmt.Sprintf("Skip ACTIVE (%s) — expires in %v", state.Direction, remaining), "ProTime Status")
+	} else {
+		sendNtfy("Skip NOT active", "ProTime Status")
+	}
+}
 
 func main() {
 	clockFlag := flag.String("clock", "", "Run a single ProTime clock action and exit (in or out)")
@@ -120,11 +403,15 @@ func main() {
 	}
 	defer db.Close()
 
+	// Start ntfy subscription for skip commands
+	startNtfySubscription()
+
 	// Set up HTTP routes
 	http.HandleFunc("/geofancy", handleGeofancy)
 	http.HandleFunc("/events", handleListEvents)
 	http.HandleFunc("/status", handleStatus)
 	http.HandleFunc("/clock", handleManualClock)
+	http.HandleFunc("/skip", handleSkip)
 	http.HandleFunc("/", handleRoot)
 
 	port := cfg.Port
@@ -138,6 +425,7 @@ func main() {
 	log.Printf("  GET /events        - List all events")
 	log.Printf("  GET /status        - Get current work status")
 	log.Printf("  POST /clock        - Manual clock in/out")
+	log.Printf("  GET/POST/DELETE /skip - Manage skip state")
 
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("Server failed: %v", err)
@@ -277,10 +565,20 @@ func handleClockWithGracePeriod(event GeofenceEvent) {
 		} else {
 			action = ClockOut
 		}
+
+		// Check if skip is active
+		if skip, reason := shouldSkip(action); skip {
+			log.Printf("Grace period expired: Skipping clock %s due to skip state: %s", action, reason)
+			go sendSkippedNotification(action, reason)
+			clearSkipState()
+			return
+		}
+
 		log.Printf("Grace period expired: Executing clock %s", action)
 		go func() {
 			if err := protime.Clock(action); err != nil {
 				log.Printf("ProTime clock error: %v", err)
+				sendClockErrorNotification(action, err)
 			}
 		}()
 	})
@@ -316,11 +614,60 @@ func handleManualClock(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		if err := protime.Clock(action); err != nil {
 			log.Printf("ProTime manual clock error: %v", err)
+			sendClockErrorNotification(action, err)
 		}
 	}()
 
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, "Clock %s action triggered", action)
+}
+
+// handleSkip manages skip state via HTTP
+// GET: returns current skip state
+// POST: sets skip (optional query params: ?direction=any|in|out&reason=...)
+// DELETE: clears skip state
+func handleSkip(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		state := getSkipState()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(state)
+
+	case http.MethodPost:
+		direction := r.URL.Query().Get("direction")
+		reason := r.URL.Query().Get("reason")
+
+		if reason == "" {
+			reason = "HTTP request"
+		}
+
+		var skipDir SkipDirection
+		switch direction {
+		case "in":
+			skipDir = SkipIn
+		case "out":
+			skipDir = SkipOut
+		default:
+			skipDir = SkipAny
+		}
+
+		setSkipState(skipDir, reason)
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(getSkipState())
+
+	case http.MethodDelete:
+		wasActive := getSkipState().Active
+		clearSkipState()
+		if wasActive {
+			go sendSkipCancelledNotification()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
+
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func getParam(r *http.Request, name string) string {
@@ -439,17 +786,25 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	pendingMu.Unlock()
 
+	// Get skip state
+	currentSkipState := getSkipState()
+
 	status := struct {
-		Zone          string          `json:"zone"`
-		AtWork        bool            `json:"at_work"`
-		LastEvent     *GeofenceEvent  `json:"last_event,omitempty"`
-		PendingAction string          `json:"pending_action,omitempty"`
-		ProTimeEnabled bool           `json:"protime_enabled"`
+		Zone           string          `json:"zone"`
+		AtWork         bool            `json:"at_work"`
+		LastEvent      *GeofenceEvent  `json:"last_event,omitempty"`
+		PendingAction  string          `json:"pending_action,omitempty"`
+		ProTimeEnabled bool            `json:"protime_enabled"`
+		SkipState      *SkipState      `json:"skip_state,omitempty"`
 	}{
 		Zone:           zone,
 		AtWork:         false,
 		PendingAction:  pendingAction,
 		ProTimeEnabled: protime != nil,
+	}
+
+	if currentSkipState.Active {
+		status.SkipState = &currentSkipState
 	}
 
 	if err == nil {
@@ -472,6 +827,13 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 		protimeStatus = fmt.Sprintf("enabled (%s)", cfg.ProTime.URL)
 	}
 
+	ntfyStatus := "disabled"
+	ntfyTopic := "N/A"
+	if cfg.Ntfy != nil && cfg.Ntfy.URL != "" {
+		ntfyStatus = fmt.Sprintf("enabled (%s/%s)", cfg.Ntfy.URL, cfg.Ntfy.CommandTopic)
+		ntfyTopic = cfg.Ntfy.CommandTopic
+	}
+
 	w.Header().Set("Content-Type", "text/html")
 	fmt.Fprintf(w, `<!DOCTYPE html>
 <html>
@@ -480,12 +842,25 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 <h1>Geofence Server</h1>
 <p><strong>ProTime integration:</strong> %s</p>
 <p><strong>Grace period:</strong> %v</p>
+<p><strong>Ntfy subscription:</strong> %s</p>
 <h2>Endpoints</h2>
 <ul>
 <li><code>POST/GET /geofancy</code> - Receive geofence events from EgiGeoZone</li>
 <li><code>GET /events</code> - List all events (optional: ?zone=work&amp;limit=50)</li>
 <li><code>GET /status</code> - Get current work status (optional: ?zone=work)</li>
 <li><code>POST /clock</code> - Manual clock in/out trigger</li>
+<li><code>GET /skip</code> - Get current skip state</li>
+<li><code>POST /skip</code> - Set skip (optional: ?direction=any|in|out&amp;reason=...)</li>
+<li><code>DELETE /skip</code> - Clear skip state</li>
+</ul>
+<h2>Skip Commands (via ntfy)</h2>
+<p>Send these messages to the <code>%s</code> topic:</p>
+<ul>
+<li><code>skip</code> or <code>skip next</code> - Skip next clocking (any direction)</li>
+<li><code>skip in</code> - Skip next clock-in only</li>
+<li><code>skip out</code> - Skip next clock-out only</li>
+<li><code>cancel</code> - Cancel pending skip</li>
+<li><code>status</code> - Get current skip status via notification</li>
 </ul>
 <h2>EgiGeoZone Configuration</h2>
 <p>In EgiGeoZone, set up a webhook with:</p>
@@ -494,5 +869,5 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 <li>Method: GET or POST</li>
 </ul>
 </body>
-</html>`, protimeStatus, cfg.GracePeriod)
+</html>`, protimeStatus, cfg.GracePeriod, ntfyStatus, ntfyTopic)
 }

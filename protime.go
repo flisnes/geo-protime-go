@@ -444,10 +444,12 @@ func (p *ProTimeClient) Clock(action ClockAction) error {
 
 	if action == ClockIn && currentlyClockedIn {
 		log.Printf("ProTime: Already clocked in, skipping")
+		go sendAlreadyNotification(action)
 		return nil
 	}
 	if action == ClockOut && !currentlyClockedIn {
 		log.Printf("ProTime: Already clocked out, skipping")
+		go sendAlreadyNotification(action)
 		return nil
 	}
 
@@ -474,6 +476,10 @@ func (p *ProTimeClient) Clock(action ClockAction) error {
 	}
 
 	log.Printf("ProTime: Clock %s completed successfully", action)
+
+	// Send push notification
+	go sendNotification(action)
+
 	return nil
 }
 
